@@ -108,7 +108,7 @@ proc newLlmClient*(config: GameConfig): LlmClient =
   if sidecarEndpoint.len > 0:
     result.transport = ltSidecar
     result.sidecarEndpoint = sidecarEndpoint.strip(chars = {'/'}, leading = false)
-    result.model = getEnv("COWORLD_LLM_MODEL", "anthropic/claude-haiku-4.5")
+    result.model = getEnv("COWORLD_LLM_MODEL", "anthropic/claude-haiku-5.5")
     result.curl = newCurly()
     return
   let
@@ -140,23 +140,33 @@ proc newLlmClient*(config: GameConfig): LlmClient =
     echo "procgen llm: no credentials — the LLM provider is unavailable; ",
       "every turn is falling back to the scripted layer"
 
+proc usesJsonPrefill*(client: LlmClient): bool =
+  ## Claude 4.6 and later models (Haiku 5.5 included) reject a prefilled final
+  ## assistant turn with a 400 `invalid_request_error`, so the `{` prefill is
+  ## only sent to the 4.5-era models that accept it: every Bedrock candidate
+  ## and any model id naming 4.5. Newer models get the user turn alone and
+  ## `extractJsonObject` finds the object in the reply.
+  client.transport == ltBedrock or "4-5" in client.model or
+    "4.5" in client.model
+
 proc requestFor*(
   client: LlmClient, system, user: string, slot: int
 ): tuple[url: string, headers: HttpHeaders, body: string] =
   ## One Messages-API request, shaped for whichever transport is live.
   ##
-  ## The assistant turn is PREFILLED with `{`. The model then continues the
+  ## On models that accept it (`usesJsonPrefill`) the assistant turn is
+  ## PREFILLED with `{`. The model then continues the
   ## object it has already started, so it cannot spend its output budget on
   ## prose before the JSON — the failure the hosted round-7 log showed as
   ## `cut off at max_tokens`. It also shortens every reply. `textOf` puts the
   ## prefix back on the way out.
+  var messages = %*[{"role": "user", "content": user}]
+  if client.usesJsonPrefill():
+    messages.add(%*{"role": "assistant", "content": JsonPrefill})
   var body = %*{
     "max_tokens": client.maxOutputTokens,
     "system": system,
-    "messages": [
-      {"role": "user", "content": user},
-      {"role": "assistant", "content": JsonPrefill}
-    ]
+    "messages": messages
   }
   var headers: HttpHeaders
   if client.transport == ltSidecar and slot >= 0:
@@ -222,8 +232,10 @@ proc textOf*(
   ## prefixing nothing would invent a reply the model never gave and the raise
   ## below is the truthful answer; and a reply that already opens with `{`,
   ## because a provider that echoes the prefilled turn would otherwise be
-  ## handed `{{` and fall back on every single turn.
-  if result.len > 0 and not result.strip(trailing = false).startsWith(JsonPrefill):
+  ## handed `{{` and fall back on every single turn. No prefix is added when
+  ## no prefill was sent (`usesJsonPrefill` false).
+  if client.usesJsonPrefill() and result.len > 0 and
+      not result.strip(trailing = false).startsWith(JsonPrefill):
     result = JsonPrefill & result
   if payload{"stop_reason"}.getStr() == "max_tokens" and '{' notin result:
     raise newException(LlmError, "reply cut off at max_tokens before any " &
